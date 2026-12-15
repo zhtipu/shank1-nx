@@ -17,6 +17,8 @@
 #include <rex/platform.h>
 #include <rex/rex_app.h>
 
+#include "achievement_names.h"
+
 // Renut's Direct3D-level renderer (sa2-nx's copy of reNut, src/renut_engine/gpu), chosen at boot with
 // sa2_renderer = "renut". Without it the app uses ReXGlue's generic Xenos GPU emulation.
 #if SHANK1_RENUT_RENDERER
@@ -84,6 +86,12 @@ class Shank1App : public rex::ReXApp {
         std::filesystem::is_regular_file(std::filesystem::path(candidate).concat(".nxpack"), ec)) {
       paths.game_data_root = candidate;
     }
+  }
+
+  // The runtime has loaded the game's XDBF by now: write the achievement names beside the unlock file, for launchers
+  // and stores that cannot read it (achievements/names.toml).
+  void OnPreLaunchModule() override {
+    if (auto* rt = runtime()) achievement_names::Write(rt->kernel_state(), rt->user_data_root());
   }
 
 #if SHANK1_RENUT_RENDERER
