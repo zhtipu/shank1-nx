@@ -452,3 +452,454 @@ index 06e8a2f..93a4554 100644
    X_STATUS status = RenameEntryInternal(path_parts);
    if (status != X_STATUS_SUCCESS) {
      return status;
+diff --git a/sdk/src/input/switch/switch_input_driver.cpp b/sdk/src/input/switch/switch_input_driver.cpp
+index a845744..a22b41d 100644
+--- a/sdk/src/input/switch/switch_input_driver.cpp
++++ b/sdk/src/input/switch/switch_input_driver.cpp
+@@ -232,24 +232,32 @@ void BuildButtonTables() {
+ // click is LSTICK.
+ uint64_t SidewaysLeftJoyCon(uint64_t p) {
+   uint64_t v = 0;
++  // Measured on a console (joycon-test, 2026-12-24, hold type Horizontal): the system names the buttons as printed and
++  // does not turn them or the stick. Held with the rail up, the left Joy-Con has RIGHT on top, DOWN on the right, LEFT
++  // at the bottom and UP on the left; so the right one (DOWN) is A, the bottom one (LEFT) B, the top one (RIGHT) X and
++  // the left one (UP) Y.
+   if (p & HidNpadButton_Down) v |= HidNpadButton_A;
+   if (p & HidNpadButton_Left) v |= HidNpadButton_B;
+   if (p & HidNpadButton_Right) v |= HidNpadButton_X;
+   if (p & HidNpadButton_Up) v |= HidNpadButton_Y;
+-  if (p & HidNpadButton_LeftSL) v |= HidNpadButton_ZL | HidNpadButton_LeftSL;
+-  if (p & HidNpadButton_LeftSR) v |= HidNpadButton_ZR | HidNpadButton_LeftSR;
++  // SL / SR are the shoulders when held sideways (L / R); the Joy-Con's own L / ZL sit on the far edge and map to
++  // the same two so nothing is lost if the system reports them.
++  if (p & (HidNpadButton_LeftSL | HidNpadButton_L)) v |= HidNpadButton_L | HidNpadButton_LeftSL;
++  if (p & (HidNpadButton_LeftSR | HidNpadButton_ZL)) v |= HidNpadButton_R | HidNpadButton_LeftSR;
+   if (p & HidNpadButton_Minus) v |= HidNpadButton_Plus;
+   if (p & HidNpadButton_StickL) v |= HidNpadButton_StickL;
+   return v;
+ }
+ uint64_t SidewaysRightJoyCon(uint64_t p) {
+   uint64_t v = 0;
++  // Measured: held with the rail up, the right Joy-Con has Y on top, X on the right, A at the bottom and B on the
++  // left; so the right one (X) is A, the bottom one (A) B, the top one (Y) X and the left one (B) Y.
+   if (p & HidNpadButton_X) v |= HidNpadButton_A;
+   if (p & HidNpadButton_A) v |= HidNpadButton_B;
+   if (p & HidNpadButton_Y) v |= HidNpadButton_X;
+   if (p & HidNpadButton_B) v |= HidNpadButton_Y;
+-  if (p & HidNpadButton_RightSL) v |= HidNpadButton_ZL | HidNpadButton_RightSL;
+-  if (p & HidNpadButton_RightSR) v |= HidNpadButton_ZR | HidNpadButton_RightSR;
++  if (p & (HidNpadButton_RightSL | HidNpadButton_R)) v |= HidNpadButton_L | HidNpadButton_RightSL;
++  if (p & (HidNpadButton_RightSR | HidNpadButton_ZR)) v |= HidNpadButton_R | HidNpadButton_RightSR;
+   if (p & HidNpadButton_Plus) v |= HidNpadButton_Plus;
+   if (p & HidNpadButton_StickR) v |= HidNpadButton_StickL;
+   return v;
+@@ -381,6 +389,7 @@ struct SwitchInputDriver::Slot {
+   // when the attached layout changes.
+   HidNpadIdType vibration_npad_id = HidNpadIdType_No1;
+   uint32_t vibration_style = 0;
++  uint64_t logged_key = ~0ull;  // last connection/style/attributes written to the log
+   int vibration_count = 0;
+   std::array<HidVibrationDeviceHandle, 2> vibration_handles{};
+   // The last value sent to the controller. Stack sampling put 5.8 % of the thread that prepares
+@@ -554,6 +563,19 @@ void SwitchInputDriver::Poll(size_t index) {
+   padUpdate(&slot.pad);
+ 
+   const bool connected = padIsConnected(&slot.pad);
++  {
++    // sa2-nx (2026-12-24): one log line whenever a slot's connection, style or attached halves change, to see how the
++    // system presents the players' controllers (split Joy-Cons, orientation, the controller applet).
++    const uint32_t style_now = padGetStyleSet(&slot.pad);
++    const uint32_t attr_now = padGetAttributes(&slot.pad);
++    const uint64_t key = (uint64_t(connected) << 63) | (uint64_t(style_now) << 16) | (attr_now & 0xFFFF);
++    if (key != slot.logged_key) {
++      slot.logged_key = key;
++      REXLOG_INFO("[pads] slot {} (npad {}): connected {}, style 0x{:X}, attributes 0x{:X} (left {}, right {})", index,
++                  uint32_t(slot.npad_id), connected, style_now, attr_now,
++                  (attr_now & HidNpadAttribute_IsLeftConnected) != 0, (attr_now & HidNpadAttribute_IsRightConnected) != 0);
++    }
++  }
+   if (connected != slot.connected) {
+     slot.connected = connected;
+     if (connected) {
+@@ -579,14 +601,40 @@ void SwitchInputDriver::Poll(size_t index) {
+   if (index != 0 && REXCVAR_GET(input_joycon_sideways)) {
+     const uint32_t style = padGetStyleSet(&slot.pad);
+     const uint32_t whole = HidNpadStyleTag_NpadJoyDual | HidNpadStyleTag_NpadFullKey | HidNpadStyleTag_NpadHandheld;
+-    if (!(style & whole) && (style & HidNpadStyleTag_NpadJoyLeft)) {
++    // A lone Joy-Con the system still treats as a pair (its assignment mode is "dual") shows as JoyDual with only one
++    // half attached: it is a single Joy-Con all the same.
++    const uint32_t attr = padGetAttributes(&slot.pad);
++    const bool left_on = (attr & HidNpadAttribute_IsLeftConnected) != 0;
++    const bool right_on = (attr & HidNpadAttribute_IsRightConnected) != 0;
++    const bool lone_left = (style & HidNpadStyleTag_NpadJoyDual) && !(style & (whole & ~HidNpadStyleTag_NpadJoyDual)) &&
++                           left_on && !right_on;
++    const bool lone_right = (style & HidNpadStyleTag_NpadJoyDual) && !(style & (whole & ~HidNpadStyleTag_NpadJoyDual)) &&
++                            right_on && !left_on;
++    const uint64_t raw = held;
++    if ((!(style & whole) && (style & HidNpadStyleTag_NpadJoyLeft)) || lone_left) {
+       held = SidewaysLeftJoyCon(held);
++      // Measured: the stick is not turned. Held with the rail up, pushing it up reads +x, right reads -y, down -x,
++      // left +y; the game wants up = +y and right = +x.
++      const HidAnalogStickState s = left;
++      left.x = -s.y;
++      left.y = s.x;
+       right = HidAnalogStickState{};
+-    } else if (!(style & whole) && (style & HidNpadStyleTag_NpadJoyRight)) {
++    } else if ((!(style & whole) && (style & HidNpadStyleTag_NpadJoyRight)) || lone_right) {
+       held = SidewaysRightJoyCon(held);
+-      left = right;
++      // Measured (stick 1): up reads -x, right +y, down +x, left -y.
++      const HidAnalogStickState s = right;
++      left.x = s.y;
++      left.y = -s.x;
+       right = HidAnalogStickState{};
+     }
++    // Test log: what the system reports for a single Joy-Con and what the game gets, on every change.
++    static std::array<uint64_t, kSlotCount> last_raw{};
++    static std::array<int, kSlotCount> logged_count{};
++    if (raw != last_raw[index] && logged_count[index] < 400) {
++      last_raw[index] = raw;
++      ++logged_count[index];
++      REXLOG_INFO("[pads] slot {} raw buttons 0x{:X} -> game 0x{:X}, stick {},{}", index, raw, held, left.x, left.y);
++    }
+   }
+   // Route recording (a test tool) follows player 1: the handheld, or No1 when the handheld is not in use.
+   if (index == 0 || (index == 1 && !slots_[0]->connected)) {
+diff --git a/sdk/src/kernel/xam/xam_input.cpp b/sdk/src/kernel/xam/xam_input.cpp
+index 80c3634..46051ce 100644
+--- a/sdk/src/kernel/xam/xam_input.cpp
++++ b/sdk/src/kernel/xam/xam_input.cpp
+@@ -9,6 +9,8 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <atomic>
++
+ #include <rex/input/input.h>
+ #include <rex/input/input_system.h>
+ #include <rex/kernel/xam/private.h>
+@@ -34,10 +36,47 @@ using rex::input::X_INPUT_VIBRATION;
+ constexpr uint32_t XINPUT_FLAG_GAMEPAD = 0x01;
+ constexpr uint32_t XINPUT_FLAG_ANY_USER = 1 << 30;
+ 
++// xam_user.cpp: a controller attached to user 1 to 3 signs that guest in (and out); tells the game with a notification.
++void NoteGuestPad(uint32_t user_index, bool connected);
++
+ rex::input::InputSystem* input_system() {
+   return static_cast<rex::input::InputSystem*>(REX_KERNEL_STATE()->emulator()->input_system());
+ }
+ 
++// sa2-nx (2026-12-24): a keystroke read for "any user" (XUSER_INDEX_ANY or the any-user flag) asks every player's
++// controller and reports which one pressed (keystroke->user_index). It used to be pinned to player 1, so a game that
++// waits for "press Start" on any pad (how Shank joins player 2) never saw the second controller.
++static u32 GetKeystrokeAnyUser(rex::input::InputSystem* is, u32 flags, ppc_ptr_t<X_INPUT_KEYSTROKE> keystroke) {
++  u32 best = X_ERROR_DEVICE_NOT_CONNECTED;
++  for (uint32_t user = 0; user < 4; ++user) {
++    const u32 result = is->GetKeystroke(user, flags, keystroke);
++    if (result == X_ERROR_SUCCESS) {
++      if (user) {
++        static std::atomic<uint32_t> logged{0};
++        if (!logged.fetch_or(1u << user)) {
++          REXKRNL_INFO("[coop] first key press from user {} (any-user read)", user);
++        }
++      }
++      return result;
++    }
++    if (result != X_ERROR_DEVICE_NOT_CONNECTED) {
++      best = result;  // empty: a pad is there, nothing pressed
++    }
++  }
++  return best;
++}
++
++// The user for an "any user" state or capability read: the first one with a controller, else user 0.
++static uint32_t FirstConnectedUser(rex::input::InputSystem* is) {
++  for (uint32_t user = 0; user < 4; ++user) {
++    X_INPUT_CAPABILITIES caps{};
++    if (is->GetCapabilities(user, 0, &caps) == X_ERROR_SUCCESS) {
++      return user;
++    }
++  }
++  return 0;
++}
++
+ void XamResetInactivity_entry() {
+   // Do we need to do anything?
+ }
+@@ -61,8 +100,7 @@ u32 XamInputGetCapabilities_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_C
+ 
+   uint32_t actual_user_index = user_index;
+   if ((actual_user_index & 0xFF) == 0xFF || (flags & XINPUT_FLAG_ANY_USER)) {
+-    // Always pin user to 0.
+-    actual_user_index = 0;
++    actual_user_index = FirstConnectedUser(input_system());
+   }
+ 
+   auto* is = input_system();
+@@ -82,8 +120,7 @@ u32 XamInputGetCapabilitiesEx_entry(u32 unk, u32 user_index, u32 flags,
+ 
+   uint32_t actual_user_index = user_index;
+   if ((actual_user_index & 0xFF) == 0xFF || (flags & XINPUT_FLAG_ANY_USER)) {
+-    // Always pin user to 0.
+-    actual_user_index = 0;
++    actual_user_index = FirstConnectedUser(input_system());
+   }
+ 
+   (void)unk;  // Unused in this implementation
+@@ -107,12 +144,22 @@ u32 XamInputGetState_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_STATE> i
+ 
+   uint32_t actual_user_index = user_index;
+   if ((actual_user_index & 0xFF) == 0xFF || (flags & XINPUT_FLAG_ANY_USER)) {
+-    // Always pin user to 0.
+-    actual_user_index = 0;
++    // Any user: the first player with a controller (player 1 whenever it has one).
++    actual_user_index = FirstConnectedUser(input_system());
+   }
+ 
+   auto* is = input_system();
+-  return is->GetState(actual_user_index, input_state);
++  const u32 result = is->GetState(actual_user_index, input_state);
++  if (actual_user_index >= 1 && actual_user_index < 4) {
++    NoteGuestPad(actual_user_index, result == X_ERROR_SUCCESS);
++  }
++  if (actual_user_index < 4) {  // [coop]: what the game gets for each player, logged when it changes
++    static std::atomic<int> last[4] = {{-1}, {-1}, {-1}, {-1}};
++    if (last[actual_user_index].exchange(int(result)) != int(result)) {
++      REXKRNL_INFO("[coop] XInputGetState(user {}) -> {:X}", actual_user_index, uint32_t(result));
++    }
++  }
++  return result;
+ }
+ 
+ // https://msdn.microsoft.com/en-us/library/windows/desktop/microsoft.directx_sdk.reference.xinputsetstate(v=vs.85).aspx
+@@ -147,14 +194,11 @@ u32 XamInputGetKeystroke_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_KEYS
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
+ 
+-  uint32_t actual_user_index = user_index;
+-  if ((actual_user_index & 0xFF) == 0xFF || (flags & XINPUT_FLAG_ANY_USER)) {
+-    // Always pin user to 0.
+-    actual_user_index = 0;
+-  }
+-
+   auto* is = input_system();
+-  return is->GetKeystroke(actual_user_index, flags, keystroke);
++  if ((user_index & 0xFF) == 0xFF || (flags & XINPUT_FLAG_ANY_USER)) {
++    return GetKeystrokeAnyUser(is, flags, keystroke);
++  }
++  return is->GetKeystroke(user_index, flags, keystroke);
+ }
+ 
+ // Same as non-ex, just takes a pointer to user index.
+@@ -170,13 +214,10 @@ u32 XamInputGetKeystrokeEx_entry(mapped_u32 user_index_ptr, u32 flags,
+   }
+ 
+   uint32_t user_index = *user_index_ptr;
+-  if ((user_index & 0xFF) == 0xFF || (flags & XINPUT_FLAG_ANY_USER)) {
+-    // Always pin user to 0.
+-    user_index = 0;
+-  }
+-
+   auto* is = input_system();
+-  auto result = is->GetKeystroke(user_index, flags, keystroke);
++  auto result = ((user_index & 0xFF) == 0xFF || (flags & XINPUT_FLAG_ANY_USER))
++                    ? GetKeystrokeAnyUser(is, flags, keystroke)
++                    : is->GetKeystroke(user_index, flags, keystroke);
+   if (XSUCCEEDED(result)) {
+     *user_index_ptr = keystroke->user_index;
+   }
+diff --git a/sdk/src/kernel/xam/xam_user.cpp b/sdk/src/kernel/xam/xam_user.cpp
+index 8778066..7a978c3 100644
+--- a/sdk/src/kernel/xam/xam_user.cpp
++++ b/sdk/src/kernel/xam/xam_user.cpp
+@@ -12,12 +12,17 @@
+ // Disable warnings about unused parameters for kernel functions
+ #pragma GCC diagnostic ignored "-Wunused-parameter"
+ 
++#include <atomic>
++#include <cstdio>
+ #include <cstring>
+ 
+ #include <rex/cvar.h>
++#include <rex/input/input.h>
++#include <rex/input/input_system.h>
+ #include <rex/kernel/xam/private.h>
+ #include <rex/logging.h>
+ #include <rex/math.h>
++#include <rex/runtime.h>
+ #include <rex/hook.h>
+ #include <rex/types.h>
+ #include <rex/string.h>
+@@ -36,6 +41,54 @@ namespace xam {
+ using namespace rex::system;
+ using namespace rex::system::xam;
+ 
++// sa2-nx (2026-12-24): players 2 to 4. The runtime has one profile (user 0), but a game's local co-op asks the sign-in
++// state of the user a controller belongs to before it lets that player join. A controller attached to guest user N
++// (the input system's assignment) counts as a locally signed-in guest "Player N+1" with its own XUID. Guests keep no
++// profile data: their settings come from user 0's defaults and writes for them are accepted and dropped.
++void NoteGuestPad(uint32_t user_index, bool connected) {
++  static std::atomic<uint32_t> signed_in{0};  // bit N: guest user N has a controller
++  const uint32_t bit = 1u << user_index;
++  uint32_t seen = signed_in.load();
++  while (((seen & bit) != 0) != connected) {
++    const uint32_t now = connected ? (seen | bit) : (seen & ~bit);
++    if (signed_in.compare_exchange_weak(seen, now)) {
++      REXKRNL_INFO("[coop] guest user {} {}: signed in mask now {:X}", user_index,
++                   connected ? "signed in (controller attached)" : "signed out (controller gone)", now | 1u);
++      // XN_SYS_SIGNINCHANGED, the parameter a mask of the signed in users (user 0 always).
++      REX_KERNEL_STATE()->BroadcastNotification(0x0000000A, now | 1u);
++      break;
++    }
++  }
++}
++
++bool GuestSignedIn(uint32_t user_index) {
++  if (user_index == 0 || user_index >= 4) {
++    return false;
++  }
++  auto* input = static_cast<rex::input::InputSystem*>(REX_KERNEL_STATE()->emulator()->input_system());
++  rex::input::X_INPUT_CAPABILITIES caps{};
++  const bool connected = input && input->GetCapabilities(user_index, 0, &caps) == X_ERROR_SUCCESS;
++  NoteGuestPad(user_index, connected);
++  return connected;
++}
++
++namespace {
++uint64_t GuestXuid(uint32_t user_index) {
++  return 0xE000000000000000ull | (0x5A5A00ull << 8) | user_index;  // an offline-style XUID, one per guest
++}
++void GuestName(uint32_t user_index, char* out, size_t size) {
++  std::snprintf(out, size, "Player %u", user_index + 1);
++}
++// One log line per call (which: 0 to 7) and user, the first time: what the game asks about players 2 to 4.
++void LogGuestProbe(unsigned which, const char* what, uint32_t user_index, uint32_t result) {
++  static std::atomic<uint32_t> logged[8];
++  const uint32_t bit = 1u << (user_index & 3);
++  if (!(logged[which & 7].fetch_or(bit) & bit)) {
++    REXKRNL_INFO("[coop] {}({}) -> {:X}", what, user_index, result);
++  }
++}
++}  // namespace
++
+ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
+   assert_true(type_mask == 1 || type_mask == 2 || type_mask == 3 || type_mask == 4 ||
+               type_mask == 7);
+@@ -45,6 +98,13 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
+   uint32_t result = X_E_NO_SUCH_USER;
+   uint64_t xuid = 0;
+   if (user_index < 4) {
++    if (user_index != 0) {
++      if ((type_mask & 1) && GuestSignedIn(user_index)) {
++        xuid = GuestXuid(user_index);
++        result = X_E_SUCCESS;
++      }
++      LogGuestProbe(0, "XamUserGetXUID", user_index, result);
++    }
+     if (user_index == 0) {
+       const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+       auto type = user_profile->type() & type_mask;
+@@ -71,6 +131,9 @@ u32 XamUserGetSigninState_entry(u32 user_index) {
+     if (user_index == 0) {
+       const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+       signin_state = user_profile->signin_state();
++    } else {
++      signin_state = GuestSignedIn(user_index) ? 1 : 0;  // 1 = signed in locally
++      LogGuestProbe(1, "XamUserGetSigninState", user_index, signin_state);
+     }
+   }
+   return signin_state;
+@@ -93,7 +156,17 @@ i32 XamUserGetSigninInfo_entry(u32 user_index, u32 flags, ppc_ptr_t<X_USER_SIGNI
+ 
+   std::memset(info, 0, sizeof(X_USER_SIGNIN_INFO));
+   if (user_index) {
+-    return X_E_NO_SUCH_USER;
++    const bool guest = GuestSignedIn(user_index);
++    LogGuestProbe(2, "XamUserGetSigninInfo", user_index, guest ? X_E_SUCCESS : X_E_NO_SUCH_USER);
++    if (!guest) {
++      return X_E_NO_SUCH_USER;
++    }
++    char name[16];
++    GuestName(user_index, name, sizeof(name));
++    info->xuid = GuestXuid(user_index);
++    info->signin_state = 1;
++    rex::string::copy_truncating(info->name, name, rex::countof(info->name));
++    return X_E_SUCCESS;
+   }
+ 
+   const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+@@ -109,7 +182,13 @@ u32 XamUserGetName_entry(u32 user_index, mapped_string buffer, u32 buffer_len) {
+   }
+ 
+   if (user_index) {
+-    return X_E_NO_SUCH_USER;
++    if (!GuestSignedIn(user_index)) {
++      return X_E_NO_SUCH_USER;
++    }
++    char name[16];
++    GuestName(user_index, name, sizeof(name));
++    rex::string::copy_truncating(buffer, std::string(name), std::min(buffer_len, uint32_t(16)));
++    return X_E_SUCCESS;
+   }
+ 
+   const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+@@ -123,7 +202,7 @@ u32 XamUserGetGamerTag_entry(u32 user_index, mapped_wstring buffer, u32 buffer_l
+     return X_E_INVALIDARG;
+   }
+ 
+-  if (user_index) {
++  if (user_index && !GuestSignedIn(user_index)) {
+     return X_E_NO_SUCH_USER;
+   }
+ 
+@@ -131,8 +210,10 @@ u32 XamUserGetGamerTag_entry(u32 user_index, mapped_wstring buffer, u32 buffer_l
+     return X_E_INVALIDARG;
+   }
+ 
++  char guest_name[16];
++  GuestName(user_index, guest_name, sizeof(guest_name));
+   const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+-  auto user_name = rex::string::to_utf16(user_profile->name());
++  auto user_name = rex::string::to_utf16(user_index ? std::string(guest_name) : user_profile->name());
+   rex::string::copy_and_swap_truncating(buffer, user_name, std::min(buffer_len, uint32_t(16)));
+   return X_E_SUCCESS;
+ }
+@@ -211,8 +292,8 @@ uint32_t XamUserReadProfileSettingsEx(uint32_t title_id, uint32_t user_index, ui
+   // Title ID = 0 means us.
+   // 0xfffe07d1 = profile?
+ 
+-  if (!xuids && user_index) {
+-    // Only support user 0.
++  if (!xuids && user_index && !GuestSignedIn(user_index)) {
++    // Only user 0 and the guests with a controller (their settings are user 0's).
+     if (overlapped) {
+       REX_KERNEL_STATE()->CompleteOverlappedImmediate(
+           REX_KERNEL_MEMORY()->HostToGuestVirtual(overlapped), X_ERROR_NO_SUCH_USER);
+@@ -309,13 +390,14 @@ u32 XamUserWriteProfileSettings_entry(u32 title_id, u32 user_index, u32 setting_
+   }
+ 
+   if (user_index) {
+-    // Only support user 0.
++    // Only user 0 keeps settings. A guest with a controller is told it worked (nothing is kept, so user 0's
++    // profile is not overwritten by player 2's settings).
++    const X_RESULT result = GuestSignedIn(user_index) ? X_ERROR_SUCCESS : X_ERROR_NO_SUCH_USER;
+     if (overlapped) {
+-      REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped.guest_address(),
+-                                                      X_ERROR_NO_SUCH_USER);
++      REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped.guest_address(), result);
+       return X_ERROR_IO_PENDING;
+     }
+-    return X_ERROR_NO_SUCH_USER;
++    return result;
+   }
+ 
+   // Update and save settings.
+@@ -377,7 +459,7 @@ u32 XamUserCheckPrivilege_entry(u32 user_index, u32 mask, mapped_u32 out_value)
+       return X_ERROR_INVALID_PARAMETER;
+     }
+ 
+-    if (user_index) {
++    if (user_index && !GuestSignedIn(user_index)) {
+       return X_ERROR_NO_SUCH_USER;
+     }
+   }
